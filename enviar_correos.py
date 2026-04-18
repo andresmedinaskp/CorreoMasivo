@@ -18,11 +18,10 @@ from PyQt5.QtWidgets import (
     QFileDialog, QTableWidget, QTableWidgetItem, QHeaderView,
     QGroupBox, QProgressBar, QMessageBox, QComboBox, QTabWidget,
     QCheckBox, QToolBar, QColorDialog, QFontComboBox, QListWidget,
-    QListWidgetItem, QDialog, QStackedWidget, QInputDialog
+    QListWidgetItem, QDialog, QStackedWidget, QInputDialog, QAction
 )
 from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTime
 from PyQt5.QtGui import QTextCharFormat, QFont, QColor
-from PyQt5.QtWidgets import QAction
 from openpyxl import load_workbook
 
 # ------------------------- CONFIGURACIÓN POR DEFECTO -------------------------
@@ -30,6 +29,9 @@ CONFIG_FILE = "config.json"
 DEFAULT_CONFIG = {
     "email": "",
     "password": "",
+    "smtp_server": "smtp.gmail.com",
+    "smtp_port": 587,
+    "smtp_security": "TLS",
     "daily_limit": 400,
     "start_time": "09:00",
     "last_excel": "",
@@ -48,19 +50,22 @@ DEFAULT_CONFIG = {
     "attachments": []
 }
 
-# ------------------------- WORKER (envío de correos con adjuntos) -------------------------
+# ------------------------- WORKER (envío de correos) -------------------------
 class EmailSenderWorker(QThread):
     log_signal = pyqtSignal(str)
     progress_signal = pyqtSignal(int, int)
     finished_signal = pyqtSignal()
     error_signal = pyqtSignal(str)
 
-    def __init__(self, excel_path, email_from, password, daily_limit, start_time,
-                 subject_mode, subject_single, subjects_list, html_body, attachments):
+    def __init__(self, excel_path, email_from, password, smtp_server, smtp_port, smtp_security,
+                 daily_limit, start_time, subject_mode, subject_single, subjects_list, html_body, attachments):
         super().__init__()
         self.excel_path = excel_path
         self.email_from = email_from
         self.password = password
+        self.smtp_server = smtp_server
+        self.smtp_port = smtp_port
+        self.smtp_security = smtp_security
         self.daily_limit = daily_limit
         self.start_time = start_time
         self.subject_mode = subject_mode
@@ -97,7 +102,8 @@ class EmailSenderWorker(QThread):
 
         # Cargar Excel
         try:
-            wb = load_workbook(self.excel_path)
+            self.log_signal.emit("📂 Leyendo archivo Excel...")
+            wb = load_workbook(self.excel_path, data_only=True, read_only=True)
             ws = wb.active
         except Exception as e:
             self.error_signal.emit(f"Error al abrir Excel: {e}")
@@ -107,13 +113,19 @@ class EmailSenderWorker(QThread):
         hoy_str = datetime.now().strftime("%Y-%m-%d")
         enviados_hoy = 0
         pendientes = []
-        for row in range(2, ws.max_row + 1):
+        # Detectar si hay encabezado
+        first_cell = ws.cell(row=1, column=1).value
+        start_row = 2 if first_cell and "correo" in str(first_cell).lower() else 1
+        self.log_signal.emit(f"🔍 Filas a revisar desde {start_row} hasta {ws.max_row}")
+        for row in range(start_row, ws.max_row + 1):
             correo = ws.cell(row=row, column=1).value
-            estado = ws.cell(row=row, column=2).value
-            fecha = ws.cell(row=row, column=3).value
+            if not correo:
+                continue
+            estado = ws.cell(row=row, column=2).value if ws.max_column >= 2 else None
+            fecha = ws.cell(row=row, column=3).value if ws.max_column >= 3 else None
             if estado == "ENVIADO" and fecha and hoy_str in str(fecha):
                 enviados_hoy += 1
-            if correo and estado != "ENVIADO":
+            if estado != "ENVIADO":
                 pendientes.append((correo, row))
 
         envios_permitidos = max(0, self.daily_limit - enviados_hoy)
@@ -156,7 +168,6 @@ class EmailSenderWorker(QThread):
                 msg["Subject"] = asunto
                 msg["From"] = self.email_from
                 msg["To"] = correo
-
                 msg.attach(MIMEText(self.html_body, "html"))
 
                 for file_path in self.attachments:
@@ -171,11 +182,19 @@ class EmailSenderWorker(QThread):
                             )
                             msg.attach(part)
 
-                with smtplib.SMTP("smtp.gmail.com", 587) as server:
+                # Conexión SMTP
+                if self.smtp_security == "SSL":
+                    server = smtplib.SMTP_SSL(self.smtp_server, self.smtp_port)
+                else:
+                    server = smtplib.SMTP(self.smtp_server, self.smtp_port)
                     server.starttls()
-                    server.login(self.email_from, self.password)
-                    server.send_message(msg)
+                server.login(self.email_from, self.password)
+                server.send_message(msg)
+                server.quit()
 
+                # Marcar como enviado
+                wb = load_workbook(self.excel_path)
+                ws = wb.active
                 ws.cell(row=row, column=2).value = "ENVIADO"
                 ws.cell(row=row, column=3).value = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 wb.save(self.excel_path)
@@ -197,6 +216,7 @@ class EmailSenderWorker(QThread):
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
+        print("[DEBUG] Iniciando ventana principal")
         self.setWindowTitle("Envío Masivo de Correos - Resolución 2275")
         self.setMinimumSize(1200, 800)
 
@@ -204,16 +224,20 @@ class MainWindow(QMainWindow):
         self.config = self.load_config()
         self.attachments_list = []
 
-        # PRIMERO crear los editores de texto y la barra de herramientas
+        # Configurar editor enriquecido primero
         self.setup_rich_text_editor()
+        print("[DEBUG] Editor enriquecido configurado")
 
-        # LUEGO construir la interfaz (que ya usa self.html_editor_rich)
+        # Construir interfaz
         self.init_ui()
+        print("[DEBUG] Interfaz construida")
 
-        # Finalmente aplicar la configuración guardada
+        # Aplicar configuración guardada (sin cargar Excel automáticamente para evitar bloqueos)
         self.apply_config_to_ui()
+        print("[DEBUG] Configuración aplicada")
 
     def load_config(self):
+        print("[DEBUG] Cargando configuración desde", CONFIG_FILE)
         if os.path.exists(CONFIG_FILE):
             with open(CONFIG_FILE, "r") as f:
                 return json.load(f)
@@ -222,6 +246,9 @@ class MainWindow(QMainWindow):
     def save_config(self):
         self.config["email"] = self.txt_email.text().strip()
         self.config["password"] = self.txt_password.text().strip()
+        self.config["smtp_server"] = self.txt_smtp_server.text().strip()
+        self.config["smtp_port"] = self.spin_smtp_port.value()
+        self.config["smtp_security"] = self.combo_smtp_security.currentText()
         self.config["daily_limit"] = self.spin_limit.value()
         self.config["start_time"] = self.time_start.time().toString("HH:mm")
         self.config["last_excel"] = self.txt_excel.text().strip()
@@ -240,19 +267,24 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "Configuración", "Configuración guardada correctamente.")
 
     def apply_config_to_ui(self):
+        print("[DEBUG] Aplicando configuración a la UI")
         self.txt_email.setText(self.config.get("email", ""))
         self.txt_password.setText(self.config.get("password", ""))
+        self.txt_smtp_server.setText(self.config.get("smtp_server", "smtp.gmail.com"))
+        self.spin_smtp_port.setValue(self.config.get("smtp_port", 587))
+        idx = self.combo_smtp_security.findText(self.config.get("smtp_security", "TLS"))
+        if idx >= 0:
+            self.combo_smtp_security.setCurrentIndex(idx)
         self.spin_limit.setValue(self.config.get("daily_limit", 400))
         if self.config.get("start_time"):
             self.time_start.setTime(QTime.fromString(self.config["start_time"], "HH:mm"))
         if self.config.get("last_excel") and os.path.exists(self.config["last_excel"]):
             self.txt_excel.setText(self.config["last_excel"])
-            self.cargar_excel()
-
+            # No cargar automáticamente para evitar bloqueos
         mode = self.config.get("subject_mode", "multiple")
-        index = self.combo_subject_mode.findData(mode)
-        if index >= 0:
-            self.combo_subject_mode.setCurrentIndex(index)
+        idx_mode = self.combo_subject_mode.findData(mode)
+        if idx_mode >= 0:
+            self.combo_subject_mode.setCurrentIndex(idx_mode)
         self.txt_subject_single.setText(self.config.get("subject_single", ""))
         subjects_list = self.config.get("subjects_list", DEFAULT_CONFIG["subjects_list"])
         self.txt_subjects_list.setPlainText("; ".join(subjects_list))
@@ -293,19 +325,16 @@ class MainWindow(QMainWindow):
         toolbar.addAction(action_underline)
 
         toolbar.addSeparator()
-
         action_color = QAction("Color", self)
         action_color.setToolTip("Color de texto")
         action_color.triggered.connect(self.apply_color)
         toolbar.addAction(action_color)
-
         toolbar.addSeparator()
 
         self.font_combo = QFontComboBox()
         self.font_combo.currentFontChanged.connect(self.apply_font)
         toolbar.addWidget(self.font_combo)
 
-        # Selector de tamaño de fuente (QComboBox normal)
         self.font_size_combo = QComboBox()
         for size in ["8", "9", "10", "11", "12", "14", "16", "18", "20", "24", "28", "32", "36", "48", "72"]:
             self.font_size_combo.addItem(size)
@@ -314,7 +343,6 @@ class MainWindow(QMainWindow):
         toolbar.addWidget(self.font_size_combo)
 
         toolbar.addSeparator()
-
         action_image = QAction("Insertar imagen", self)
         action_image.triggered.connect(self.insert_image)
         toolbar.addAction(action_image)
@@ -336,7 +364,6 @@ class MainWindow(QMainWindow):
         toolbar.addAction(action_align_right)
 
         toolbar.addSeparator()
-
         action_list_bullet = QAction("Viñetas", self)
         action_list_bullet.triggered.connect(lambda: self.html_editor_rich.insertHtml("<ul><li>Elemento</li></ul>"))
         toolbar.addAction(action_list_bullet)
@@ -397,31 +424,93 @@ class MainWindow(QMainWindow):
 
     # ------------------------- Funciones de la interfaz -------------------------
     def seleccionar_excel(self):
+        print("[DEBUG] Botón 'Examinar...' presionado")
         archivo, _ = QFileDialog.getOpenFileName(self, "Seleccionar archivo Excel", "", "Excel files (*.xlsx *.xls)")
         if archivo:
+            print(f"[DEBUG] Archivo seleccionado: {archivo}")
             self.txt_excel.setText(archivo)
-            self.cargar_excel()
+            # No cargar automáticamente; el usuario debe hacer clic en "Cargar Excel"
+            # self.cargar_excel()  # Lo cargamos manualmente con el botón
+        else:
+            print("[DEBUG] No se seleccionó ningún archivo")
 
     def cargar_excel(self):
+        print("[DEBUG] Botón 'Cargar Excel y pendientes' presionado")
         ruta = self.txt_excel.text().strip()
+        print(f"[DEBUG] Ruta del Excel: {ruta}")
         if not ruta or not os.path.exists(ruta):
+            print("[DEBUG] Error: ruta inválida o archivo no existe")
             QMessageBox.warning(self, "Error", "Seleccione un archivo Excel válido.")
             return
 
+        # Mostrar barra de progreso
+        self.progress_bar.setVisible(True)
+        self.progress_bar.setValue(0)
+        QApplication.processEvents()  # Forzar actualización de la UI
+
         try:
-            wb = load_workbook(ruta)
+            print("[DEBUG] Cargando workbook con openpyxl...")
+            # Usar read_only=True para velocidad y data_only=True para obtener valores
+            wb = load_workbook(ruta, data_only=True, read_only=True)
             ws = wb.active
+            print("[DEBUG] Workbook cargado correctamente")
         except Exception as e:
+            print(f"[DEBUG] Excepción al cargar Excel: {e}")
+            self.progress_bar.setVisible(False)
             QMessageBox.critical(self, "Error", f"No se pudo leer el Excel:\n{e}")
             return
 
-        pendientes = []
-        for row in range(2, ws.max_row + 1):
-            correo = ws.cell(row=row, column=1).value
-            estado = ws.cell(row=row, column=2).value
-            if correo and estado != "ENVIADO":
-                pendientes.append((correo, row))
+        # Detectar encabezado
+        first_cell = ws.cell(row=1, column=1).value
+        start_row = 2 if first_cell and "correo" in str(first_cell).lower() else 1
+        print(f"[DEBUG] start_row = {start_row}")
 
+        # Obtener el número total de filas con datos (usando iter_rows para evitar filas vacías al final)
+        # Primero, determinamos la última fila con contenido en la columna A
+        max_row_with_data = 0
+        # Iterar manualmente hasta encontrar celdas vacías consecutivas (más eficiente)
+        # Pero como read_only=True, podemos iterar una vez para contar
+        print("[DEBUG] Contando filas con datos...")
+        row_count = 0
+        for row in ws.iter_rows(min_row=start_row, max_col=1, values_only=True):
+            if row[0] is not None and str(row[0]).strip():
+                row_count += 1
+            else:
+                # Si encontramos una celda vacía, asumimos que las siguientes también lo están (opcional)
+                # Para no arriesgar, seguimos hasta el final pero limitamos a 100000
+                pass
+            # Actualizar barra de progreso cada 1000 filas
+            if row_count % 1000 == 0:
+                QApplication.processEvents()
+        max_row_with_data = start_row + row_count - 1
+        print(f"[DEBUG] Última fila con datos: {max_row_with_data}")
+
+        pendientes = []
+        # Configurar barra de progreso
+        self.progress_bar.setMaximum(row_count)
+        self.progress_bar.setValue(0)
+        QApplication.processEvents()
+
+        print("[DEBUG] Leyendo filas y buscando pendientes...")
+        processed = 0
+        for row in ws.iter_rows(min_row=start_row, max_col=3, values_only=True):
+            correo = row[0]
+            estado = row[1] if len(row) > 1 else None
+            # fecha = row[2] if len(row) > 2 else None  # No usamos fecha en esta lectura
+            if not correo or not str(correo).strip():
+                continue
+            if estado != "ENVIADO":
+                pendientes.append((correo, start_row + processed))
+            processed += 1
+            # Actualizar barra de progreso cada 100 filas para no saturar la UI
+            if processed % 100 == 0:
+                self.progress_bar.setValue(processed)
+                QApplication.processEvents()
+
+        self.progress_bar.setVisible(False)
+        print(f"[DEBUG] Total pendientes encontrados: {len(pendientes)}")
+
+        # Mostrar en la tabla
         self.table_pendientes.setRowCount(len(pendientes))
         for i, (correo, fila) in enumerate(pendientes):
             self.table_pendientes.setItem(i, 0, QTableWidgetItem(correo))
@@ -430,8 +519,7 @@ class MainWindow(QMainWindow):
         self.log_text.append(f"📂 Archivo cargado: {ruta}")
         self.log_text.append(f"📧 Pendientes encontrados: {len(pendientes)}")
         self.btn_iniciar.setEnabled(True)
-        print(f"Filas totales: {ws.max_row}, Columnas: {ws.max_column}")
-        print(f"Celda A1: '{ws.cell(1,1).value}', A2: '{ws.cell(2,1).value}'")
+        print("[DEBUG] Carga de Excel finalizada correctamente")
 
     def add_attachment(self):
         files, _ = QFileDialog.getOpenFileNames(self, "Seleccionar archivos adjuntos")
@@ -456,9 +544,6 @@ class MainWindow(QMainWindow):
             self.html_editor_rich.setHtml(self.html_editor_advanced.toPlainText())
 
     def previsualizar_html(self):
-        # Para evitar dependencia de QtWebEngine, usamos un QDialog simple con QTextBrowser
-        # (no renderiza HTML completo, pero muestra el código y texto plano)
-        # Si deseas renderizado completo, instala PyQtWebEngine y usa QWebEngineView
         try:
             from PyQt5.QtWebEngineWidgets import QWebEngineView
             preview = QDialog(self)
@@ -474,7 +559,6 @@ class MainWindow(QMainWindow):
             layout.addWidget(web_view)
             preview.exec_()
         except ImportError:
-            # Fallback: mostrar el HTML en un QTextEdit
             QMessageBox.information(self, "Previsualización limitada", "Instale PyQtWebEngine para vista previa completa.\n\nMostrando código HTML:")
             dlg = QDialog(self)
             dlg.setWindowTitle("Código HTML")
@@ -518,6 +602,9 @@ class MainWindow(QMainWindow):
         ruta_excel = self.txt_excel.text().strip()
         email = self.txt_email.text().strip()
         password = self.txt_password.text().strip()
+        smtp_server = self.txt_smtp_server.text().strip()
+        smtp_port = self.spin_smtp_port.value()
+        smtp_security = self.combo_smtp_security.currentText()
         limite = self.spin_limit.value()
         hora_inicio = self.time_start.time()
 
@@ -525,7 +612,10 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Error", "Seleccione un archivo Excel válido.")
             return
         if not email or not password:
-            QMessageBox.warning(self, "Error", "Ingrese el correo emisor y su contraseña de aplicación.")
+            QMessageBox.warning(self, "Error", "Ingrese el correo emisor y su contraseña.")
+            return
+        if not smtp_server:
+            QMessageBox.warning(self, "Error", "Ingrese el servidor SMTP.")
             return
 
         subject_mode = self.combo_subject_mode.currentData()
@@ -550,9 +640,9 @@ class MainWindow(QMainWindow):
         self.save_config()
 
         self.worker = EmailSenderWorker(
-            ruta_excel, email, password, limite, hora_inicio,
-            subject_mode, subject_single, subjects_list, html_body,
-            self.attachments_list
+            ruta_excel, email, password, smtp_server, smtp_port, smtp_security,
+            limite, hora_inicio, subject_mode, subject_single, subjects_list,
+            html_body, self.attachments_list
         )
         self.worker.log_signal.connect(self.log_text.append)
         self.worker.progress_signal.connect(self.actualizar_progreso)
@@ -599,10 +689,11 @@ class MainWindow(QMainWindow):
         self.btn_detener.setEnabled(False)
         self.progress_bar.setValue(0)
         self.log_text.append("🔁 Proceso de envío terminado.")
-        self.cargar_excel()
+        self.cargar_excel()   # Recargar pendientes después del envío
 
     # ------------------------- Construcción de la UI -------------------------
     def init_ui(self):
+        print("[DEBUG] Construyendo la interfaz de usuario...")
         central = QWidget()
         self.setCentralWidget(central)
         main_layout = QVBoxLayout(central)
@@ -616,6 +707,7 @@ class MainWindow(QMainWindow):
 
         group_basic = QGroupBox("Datos básicos")
         basic_layout = QVBoxLayout()
+
         excel_layout = QHBoxLayout()
         excel_layout.addWidget(QLabel("Archivo Excel:"))
         self.txt_excel = QLineEdit()
@@ -632,11 +724,31 @@ class MainWindow(QMainWindow):
         basic_layout.addLayout(email_layout)
 
         pwd_layout = QHBoxLayout()
-        pwd_layout.addWidget(QLabel("Contraseña (App Password):"))
+        pwd_layout.addWidget(QLabel("Contraseña:"))
         self.txt_password = QLineEdit()
         self.txt_password.setEchoMode(QLineEdit.Password)
         pwd_layout.addWidget(self.txt_password)
         basic_layout.addLayout(pwd_layout)
+
+        smtp_layout = QHBoxLayout()
+        smtp_layout.addWidget(QLabel("Servidor SMTP:"))
+        self.txt_smtp_server = QLineEdit()
+        self.txt_smtp_server.setPlaceholderText("smtp.gmail.com")
+        smtp_layout.addWidget(self.txt_smtp_server)
+        basic_layout.addLayout(smtp_layout)
+
+        port_layout = QHBoxLayout()
+        port_layout.addWidget(QLabel("Puerto:"))
+        self.spin_smtp_port = QSpinBox()
+        self.spin_smtp_port.setRange(1, 65535)
+        self.spin_smtp_port.setValue(587)
+        port_layout.addWidget(self.spin_smtp_port)
+        port_layout.addStretch()
+        port_layout.addWidget(QLabel("Seguridad:"))
+        self.combo_smtp_security = QComboBox()
+        self.combo_smtp_security.addItems(["TLS", "SSL"])
+        port_layout.addWidget(self.combo_smtp_security)
+        basic_layout.addLayout(port_layout)
 
         limit_layout = QHBoxLayout()
         limit_layout.addWidget(QLabel("Límite diario de envíos:"))
@@ -682,7 +794,9 @@ class MainWindow(QMainWindow):
         config_layout.addWidget(self.table_pendientes)
 
         self.progress_bar = QProgressBar()
+        self.progress_bar.setVisible(False)
         config_layout.addWidget(self.progress_bar)
+
         self.log_text = QTextEdit()
         self.log_text.setReadOnly(True)
         config_layout.addWidget(QLabel("Registro de envíos:"))
@@ -694,7 +808,6 @@ class MainWindow(QMainWindow):
         tab_email = QWidget()
         email_custom_layout = QVBoxLayout(tab_email)
 
-        # Asunto
         group_subject = QGroupBox("Configuración del asunto")
         subject_layout = QVBoxLayout()
         mode_layout = QHBoxLayout()
@@ -719,7 +832,6 @@ class MainWindow(QMainWindow):
         group_subject.setLayout(subject_layout)
         email_custom_layout.addWidget(group_subject)
 
-        # Editor de cuerpo del mensaje
         group_body = QGroupBox("Cuerpo del mensaje")
         body_layout = QVBoxLayout()
 
@@ -728,10 +840,10 @@ class MainWindow(QMainWindow):
         body_layout.addWidget(self.check_html_mode)
 
         self.stacked_editor = QStackedWidget()
-        self.stacked_editor.addWidget(self.html_editor_rich)      # índice 0
+        self.stacked_editor.addWidget(self.html_editor_rich)
         self.html_editor_advanced = QTextEdit()
         self.html_editor_advanced.setPlainText("")
-        self.stacked_editor.addWidget(self.html_editor_advanced)  # índice 1
+        self.stacked_editor.addWidget(self.html_editor_advanced)
         body_layout.addWidget(self.stacked_editor)
 
         btn_layout = QHBoxLayout()
@@ -772,6 +884,7 @@ class MainWindow(QMainWindow):
         self.btn_detener.setEnabled(False)
         self.on_subject_mode_changed()
         self.stacked_editor.setCurrentIndex(0)
+        print("[DEBUG] Interfaz construida correctamente")
 
     def on_subject_mode_changed(self):
         mode = self.combo_subject_mode.currentData()
