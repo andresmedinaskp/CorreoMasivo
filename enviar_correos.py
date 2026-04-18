@@ -24,6 +24,20 @@ from PyQt5.QtCore import Qt, QThread, pyqtSignal, QTime
 from PyQt5.QtGui import QTextCharFormat, QFont, QColor
 from openpyxl import load_workbook
 
+try:
+    from instrucciones import crear_pestana_instrucciones
+    INSTRUCCIONES_DISPONIBLE = True
+except ImportError:
+    INSTRUCCIONES_DISPONIBLE = False
+    print("[ADVERTENCIA] No se encontró 'instrucciones.py'. La pestaña de instrucciones no estará disponible.")
+
+# Después de los otros imports
+try:
+    from licencia import verificar_licencia_global
+    LICENCIA_DISPONIBLE = True
+except ImportError:
+    LICENCIA_DISPONIBLE = False
+    print("[ADVERTENCIA] Módulo 'licencia.py' no encontrado. La verificación de licencia no está disponible.")
 # ------------------------- CONFIGURACIÓN POR DEFECTO -------------------------
 CONFIG_FILE = "config.json"
 DEFAULT_CONFIG = {
@@ -217,7 +231,7 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         print("[DEBUG] Iniciando ventana principal")
-        self.setWindowTitle("Envío Masivo de Correos - Resolución 2275")
+        self.setWindowTitle("Envío Masivo de Correos")
         self.setMinimumSize(1200, 800)
 
         self.worker = None
@@ -293,6 +307,12 @@ class MainWindow(QMainWindow):
         self.html_editor_advanced.setPlainText(html)
         self.attachments_list = self.config.get("attachments", [])
         self.update_attachments_list()
+        
+        if LICENCIA_DISPONIBLE:
+            ok, msg = verificar_licencia_global("GestorCorreo")
+            self.label_licencia.setText(msg)
+        else:
+            self.label_licencia.setText("⚠️ Verificación de licencia no disponible")
 
     def update_attachments_list(self):
         self.list_attachments.clear()
@@ -437,80 +457,24 @@ class MainWindow(QMainWindow):
     def cargar_excel(self):
         print("[DEBUG] Botón 'Cargar Excel y pendientes' presionado")
         ruta = self.txt_excel.text().strip()
-        print(f"[DEBUG] Ruta del Excel: {ruta}")
         if not ruta or not os.path.exists(ruta):
-            print("[DEBUG] Error: ruta inválida o archivo no existe")
             QMessageBox.warning(self, "Error", "Seleccione un archivo Excel válido.")
             return
 
-        # Mostrar barra de progreso
-        self.progress_bar.setVisible(True)
-        self.progress_bar.setValue(0)
-        QApplication.processEvents()  # Forzar actualización de la UI
+        # Deshabilitar botones durante la carga
+        self.btn_cargar.setEnabled(False)
+        self.btn_excel.setEnabled(False)
+        self.log_text.append("⏳ Cargando archivo Excel... Esto puede tomar unos segundos.")
 
-        try:
-            print("[DEBUG] Cargando workbook con openpyxl...")
-            # Usar read_only=True para velocidad y data_only=True para obtener valores
-            wb = load_workbook(ruta, data_only=True, read_only=True)
-            ws = wb.active
-            print("[DEBUG] Workbook cargado correctamente")
-        except Exception as e:
-            print(f"[DEBUG] Excepción al cargar Excel: {e}")
-            self.progress_bar.setVisible(False)
-            QMessageBox.critical(self, "Error", f"No se pudo leer el Excel:\n{e}")
-            return
+        # Crear y conectar el hilo
+        self.loader_thread = ExcelLoaderThread(ruta)
+        self.loader_thread.progress_signal.connect(self.log_text.append)
+        self.loader_thread.finished_signal.connect(self.on_excel_loaded)
+        self.loader_thread.error_signal.connect(lambda e: QMessageBox.critical(self, "Error", f"No se pudo leer el Excel:\n{e}"))
+        self.loader_thread.start()
 
-        # Detectar encabezado
-        first_cell = ws.cell(row=1, column=1).value
-        start_row = 2 if first_cell and "correo" in str(first_cell).lower() else 1
-        print(f"[DEBUG] start_row = {start_row}")
-
-        # Obtener el número total de filas con datos (usando iter_rows para evitar filas vacías al final)
-        # Primero, determinamos la última fila con contenido en la columna A
-        max_row_with_data = 0
-        # Iterar manualmente hasta encontrar celdas vacías consecutivas (más eficiente)
-        # Pero como read_only=True, podemos iterar una vez para contar
-        print("[DEBUG] Contando filas con datos...")
-        row_count = 0
-        for row in ws.iter_rows(min_row=start_row, max_col=1, values_only=True):
-            if row[0] is not None and str(row[0]).strip():
-                row_count += 1
-            else:
-                # Si encontramos una celda vacía, asumimos que las siguientes también lo están (opcional)
-                # Para no arriesgar, seguimos hasta el final pero limitamos a 100000
-                pass
-            # Actualizar barra de progreso cada 1000 filas
-            if row_count % 1000 == 0:
-                QApplication.processEvents()
-        max_row_with_data = start_row + row_count - 1
-        print(f"[DEBUG] Última fila con datos: {max_row_with_data}")
-
-        pendientes = []
-        # Configurar barra de progreso
-        self.progress_bar.setMaximum(row_count)
-        self.progress_bar.setValue(0)
-        QApplication.processEvents()
-
-        print("[DEBUG] Leyendo filas y buscando pendientes...")
-        processed = 0
-        for row in ws.iter_rows(min_row=start_row, max_col=3, values_only=True):
-            correo = row[0]
-            estado = row[1] if len(row) > 1 else None
-            # fecha = row[2] if len(row) > 2 else None  # No usamos fecha en esta lectura
-            if not correo or not str(correo).strip():
-                continue
-            if estado != "ENVIADO":
-                pendientes.append((correo, start_row + processed))
-            processed += 1
-            # Actualizar barra de progreso cada 100 filas para no saturar la UI
-            if processed % 100 == 0:
-                self.progress_bar.setValue(processed)
-                QApplication.processEvents()
-
-        self.progress_bar.setVisible(False)
-        print(f"[DEBUG] Total pendientes encontrados: {len(pendientes)}")
-
-        # Mostrar en la tabla
+    def on_excel_loaded(self, pendientes, ruta):
+        """Callback cuando el hilo termina de cargar el Excel."""
         self.table_pendientes.setRowCount(len(pendientes))
         for i, (correo, fila) in enumerate(pendientes):
             self.table_pendientes.setItem(i, 0, QTableWidgetItem(correo))
@@ -519,7 +483,8 @@ class MainWindow(QMainWindow):
         self.log_text.append(f"📂 Archivo cargado: {ruta}")
         self.log_text.append(f"📧 Pendientes encontrados: {len(pendientes)}")
         self.btn_iniciar.setEnabled(True)
-        print("[DEBUG] Carga de Excel finalizada correctamente")
+        self.btn_cargar.setEnabled(True)
+        self.btn_excel.setEnabled(True)
 
     def add_attachment(self):
         files, _ = QFileDialog.getOpenFileNames(self, "Seleccionar archivos adjuntos")
@@ -885,6 +850,23 @@ class MainWindow(QMainWindow):
         self.on_subject_mode_changed()
         self.stacked_editor.setCurrentIndex(0)
         print("[DEBUG] Interfaz construida correctamente")
+        
+        self.label_licencia = QLabel()
+        self.label_licencia.setAlignment(Qt.AlignCenter)
+        self.label_licencia.setStyleSheet("color: gray; margin-top: 5px;")
+        main_layout.addWidget(self.label_licencia)
+        
+        if INSTRUCCIONES_DISPONIBLE:
+            tab_instrucciones = crear_pestana_instrucciones()
+            tabs.addTab(tab_instrucciones, "📘 Instrucciones")
+        else:
+            # Opcional: crear una pestaña de texto simple si no está disponible
+            tab_fallback = QWidget()
+            layout_fallback = QVBoxLayout(tab_fallback)
+            label = QLabel("Módulo de instrucciones no encontrado.\nAsegúrese de que 'instrucciones.py' esté en la misma carpeta.")
+            label.setWordWrap(True)
+            layout_fallback.addWidget(label)
+            tabs.addTab(tab_fallback, "Instrucciones")
 
     def on_subject_mode_changed(self):
         mode = self.combo_subject_mode.currentData()
@@ -894,11 +876,59 @@ class MainWindow(QMainWindow):
         else:
             self.txt_subject_single.setEnabled(False)
             self.txt_subjects_list.setEnabled(True)
+class ExcelLoaderThread(QThread):
+    finished_signal = pyqtSignal(list, str)  # pendientes, ruta
+    error_signal = pyqtSignal(str)
+    progress_signal = pyqtSignal(str)
+
+    def __init__(self, excel_path):
+        super().__init__()
+        self.excel_path = excel_path
+
+    def run(self):
+        try:
+            self.progress_signal.emit("📂 Abriendo archivo...")
+            wb = load_workbook(self.excel_path, data_only=True, read_only=True)
+            ws = wb.active
+            self.progress_signal.emit(f"✅ Archivo abierto. Procesando hasta fila {ws.max_row}...")
+
+            pendientes = []
+            first_cell = ws.cell(row=1, column=1).value
+            start_row = 2 if first_cell and "correo" in str(first_cell).lower() else 1
+            total = ws.max_row - start_row + 1
+            for idx, row in enumerate(range(start_row, ws.max_row + 1)):
+                if idx % 500 == 0:
+                    self.progress_signal.emit(f"📊 Procesando fila {row}...")
+                correo = ws.cell(row=row, column=1).value
+                if not correo:
+                    continue
+                estado = ws.cell(row=row, column=2).value if ws.max_column >= 2 else None
+                if estado != "ENVIADO":
+                    pendientes.append((correo, row))
+            self.finished_signal.emit(pendientes, self.excel_path)
+        except Exception as e:
+            self.error_signal.emit(str(e))
 
 
 # ------------------------- PUNTO DE ENTRADA -------------------------
 if __name__ == "__main__":
     app = QApplication(sys.argv)
+
+    # Verificar licencia (si el módulo está disponible)
+    if LICENCIA_DISPONIBLE:
+        ok, mensaje = verificar_licencia_global("GestorCorreo")
+        if not ok:
+            QMessageBox.critical(None, "Licencia inválida", 
+                f"El programa no puede ejecutarse:\n{mensaje}\n\n"
+                "Por favor, contacte al administrador para obtener una licencia válida.")
+            sys.exit(1)
+        else:
+            # Mostrar mensaje de licencia válida en consola (opcional)
+            print(mensaje)
+    else:
+        print("⚠️ Ejecutando sin verificación de licencia (módulo no encontrado)")
+
     window = MainWindow()
     window.show()
     sys.exit(app.exec_())
+    #pyinstaller --onefile --icon=gmail.ico --name="Gestor de Correos" --noconsole  enviar_correos.py  
